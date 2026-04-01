@@ -106,10 +106,11 @@ class TestValidateConfig:
         settings = validate_config()
         assert settings is not None
 
-    def test_validate_config_failure(self, monkeypatch, capsys):
+    def test_validate_config_failure(self, monkeypatch, capsys, tmp_path):
         """Should return None on invalid config."""
-        # Clear any existing DATABASE_URL
+        # Clear any existing DATABASE_URL and move away from repo .env
         monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.chdir(tmp_path)
 
         settings = validate_config()
         assert settings is None

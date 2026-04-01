@@ -9,6 +9,8 @@ from polymarket_insider_tracker.ingestor.clob_client import (
     ClobClient,
     RateLimiter,
     RetryError,
+    _compute_retry_delay,
+    _exception_status_code,
     with_retry,
 )
 from polymarket_insider_tracker.ingestor.models import Market, Orderbook
@@ -358,3 +360,30 @@ class TestClobClient:
 
         assert result == "0.51"
         mock_base_client.get_price.assert_called_with("token123", side="SELL")
+
+
+class FakeResponse:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+class FakeError(Exception):
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class TestRetryHelpers:
+    def test_exception_status_code_from_attr(self) -> None:
+        assert _exception_status_code(FakeError("boom", 429)) == 429
+
+    def test_exception_status_code_from_response(self) -> None:
+        err = Exception("boom")
+        err.response = FakeResponse(503)
+        assert _exception_status_code(err) == 503
+
+    def test_compute_retry_delay_429_is_longer(self) -> None:
+        normal = _compute_retry_delay(0, 1.0, jitter_ratio=0.0, status_code=500)
+        rate_limited = _compute_retry_delay(0, 1.0, jitter_ratio=0.0, status_code=429)
+        assert normal == 1.0
+        assert rate_limited == 2.0

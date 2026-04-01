@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import random
 import time
 from collections.abc import Callable
 from functools import wraps
@@ -20,11 +21,13 @@ T = TypeVar("T")
 
 # Constants
 DEFAULT_HOST = "https://clob.polymarket.com"
-MAX_REQUESTS_PER_SECOND = 10
+MAX_REQUESTS_PER_SECOND = 5
 MIN_REQUEST_INTERVAL = 1.0 / MAX_REQUESTS_PER_SECOND  # 0.1 seconds
 
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BASE_DELAY = 1.0
+DEFAULT_RETRY_MAX_DELAY = 30.0
+DEFAULT_RETRY_JITTER_RATIO = 0.25
 RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
 
 
@@ -69,21 +72,52 @@ class RetryError(Exception):
         self.last_exception = last_exception
 
 
+def _exception_status_code(exc: Exception) -> int | None:
+    """Extract an HTTP-like status code from an exception if present."""
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+
+    response = getattr(exc, "response", None)
+    response_status = getattr(response, "status_code", None)
+    if isinstance(response_status, int):
+        return response_status
+
+    text = str(exc)
+    for code in RETRY_STATUS_CODES:
+        if f"status_code={code}" in text or f"status code {code}" in text or f" {code}" in text:
+            return code
+
+    return None
+
+
+def _compute_retry_delay(
+    attempt: int,
+    base_delay: float,
+    *,
+    max_delay: float = DEFAULT_RETRY_MAX_DELAY,
+    jitter_ratio: float = DEFAULT_RETRY_JITTER_RATIO,
+    status_code: int | None = None,
+) -> float:
+    """Compute exponential backoff delay with bounded jitter."""
+    delay = min(base_delay * (2**attempt), max_delay)
+    if status_code == 429:
+        delay = min(delay * 2, max_delay)
+
+    jitter_span = delay * jitter_ratio
+    if jitter_span <= 0:
+        return delay
+
+    jitter = random.uniform(0.0, jitter_span)
+    return min(delay + jitter, max_delay)
+
+
 def with_retry(
     max_retries: int = DEFAULT_MAX_RETRIES,
     base_delay: float = DEFAULT_RETRY_BASE_DELAY,
     retry_on: tuple[type[Exception], ...] = (Exception,),
 ) -> Callable[[Callable[P, T]], Callable[P, T]]:
-    """Decorator for adding retry logic with exponential backoff.
-
-    Args:
-        max_retries: Maximum number of retry attempts.
-        base_delay: Base delay in seconds (doubles with each retry).
-        retry_on: Tuple of exception types to retry on.
-
-    Returns:
-        Decorated function with retry logic.
-    """
+    """Decorator for adding retry logic with exponential backoff and jitter."""
 
     def decorator(func: Callable[P, T]) -> Callable[P, T]:
         @wraps(func)
@@ -98,11 +132,13 @@ def with_retry(
                     if attempt == max_retries:
                         break
 
-                    delay = base_delay * (2**attempt)
+                    status_code = _exception_status_code(e)
+                    delay = _compute_retry_delay(attempt, base_delay, status_code=status_code)
                     logger.warning(
-                        "Attempt %d/%d failed: %s. Retrying in %.1f seconds...",
+                        "Attempt %d/%d failed%s: %s. Retrying in %.2f seconds...",
                         attempt + 1,
                         max_retries + 1,
+                        f" (status {status_code})" if status_code is not None else "",
                         str(e),
                         delay,
                     )
@@ -126,7 +162,7 @@ class ClobClient:
     """Wrapper around py-clob-client with rate limiting and retry logic.
 
     This client provides a clean interface for querying Polymarket CLOB data
-    with built-in rate limiting (10 requests/second) and automatic retry
+    with built-in rate limiting (5 requests/second) and automatic retry
     with exponential backoff on transient errors.
 
     Example:
